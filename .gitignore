@@ -1,0 +1,13 @@
+# Ignore large raw CCTV image folders (download from course Google Drive instead)
+data/cctv_images/
+data/raw_images/
+
+# Ignore Python virtual environments and cache
+.venv/
+venv/
+__pycache__/
+*.pyc
+.DS_Store
+
+# Ignore YOLO weights downloaded at runtime
+*.pt
