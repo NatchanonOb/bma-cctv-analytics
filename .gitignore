@@ -1,6 +1,5 @@
-# Ignore large raw CCTV image folders (download from course Google Drive instead)
+# Ignore large raw CCTV image folders
 data/cctv_images/
-data/raw_images/
 
 # Ignore Python virtual environments and cache
 .venv/
