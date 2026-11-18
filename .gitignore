@@ -8,5 +8,10 @@ __pycache__/
 *.pyc
 .DS_Store
 
+
 # Ignore YOLO weights downloaded at runtime
 *.pt
+data/cache/open_meteo/
+.env
+
+data/staging/overpass_cache/
