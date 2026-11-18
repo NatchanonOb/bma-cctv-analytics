@@ -4,5 +4,7 @@ End-to-end data engineering, computer vision, data science, and BI dashboard wor
 
 ## 1. Setup Environment
 ```bash
+python -m venv .venv
+source .venv/bin/activate
 pip install -r requirements.txt
 playwright install chromium
