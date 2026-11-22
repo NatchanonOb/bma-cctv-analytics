@@ -21,8 +21,8 @@ import requests
 # ---------------------------------------------------------------- config ----
 # Adjust this list after testing which endpoints work from your network.
 OVERPASS_ENDPOINTS = [
+    "https://maps.mail.ru/osm/tools/overpass/api/interpreter",
     "https://overpass-api.de/api/interpreter",
-    "https://overpass.private.coffee/api/interpreter",
 ]
 HEADERS = {"User-Agent": "chula-dsde-project/1.0 (student project)"}
 POI_RADIUS_M = 300
