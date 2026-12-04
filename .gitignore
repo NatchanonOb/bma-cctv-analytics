@@ -1,19 +1,24 @@
-# Ignore large raw CCTV image folders
-data/cctv_images/
+# Secrets & local environment
+.env
 
-# Ignore Python virtual environments and cache
+# Python virtual environments & bytecode
 .venv/
 venv/
 __pycache__/
 *.pyc
+
+# OS artifacts
 .DS_Store
 
-
-# Ignore YOLO weights downloaded at runtime
+# Raw CCTV images & runtime model weights
+data/cctv_images/
 *.pt
-data/cache/open_meteo/
-.env
 
+# API caches & debug previews
+data/cache/
 data/staging/overpass_cache/
+data/staging/debug_previews/
 
-
+# Local CSV exports (keep data/cctv_info.csv tracked)
+data/staging/*.csv
+data/mart/*.csv

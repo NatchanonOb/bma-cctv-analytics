@@ -1,4 +1,4 @@
-image_name,camera_id,captured_at,car_count,motorcycle_count,bus_count,truck_count,pcu_density,brightness,wet_glare_score
+﻿image_name,camera_id,captured_at,car_count,motorcycle_count,bus_count,truck_count,pcu_density,brightness,wet_glare_score
 1028_แยกสะพานแดง_แยกสะพานแดง_20260825_061012.jpg,1028,2026-08-25 06:10:12,3,0,0,0,3.0,134.11,0.0027
 1028_แยกสะพานแดง_แยกสะพานแดง_20260825_062100.jpg,1028,2026-08-25 06:21:00,3,1,0,1,5.8,128.4,0.0122
 1028_แยกสะพานแดง_แยกสะพานแดง_20260825_063115.jpg,1028,2026-08-25 06:31:15,4,0,1,0,6.5,136.52,0.0112

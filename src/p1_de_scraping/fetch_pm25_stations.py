@@ -10,6 +10,7 @@
 # the most recent weeks/months, so late-Aug 2026 data is likely gone by now.
 #
 # Needs a FREE API key: https://explore.openaq.org/register
+#   macOS/Linux: export OPENAQ_API_KEY="your-key"
 #   PowerShell:  $env:OPENAQ_API_KEY="your-key"
 #   or put OPENAQ_API_KEY=your-key in a .env file at the repo root (git-ignore it!)
 #
@@ -54,6 +55,7 @@ MAX_STATION_KM = 15.0     # cameras farther than this from any station get NaN
 MIN_COVERAGE = 0.5        # drop stations with valid data in < 50% of the window hours
 REQUEST_PAUSE_S = 1.1     # free key allows 60 requests/minute
 PAGE_LIMIT = 1000
+MAX_5XX_RETRIES = 3       # fail fast on broken sensors returning persistent HTTP 500
 
 
 # ==============================================================================
@@ -71,7 +73,7 @@ def load_api_key(data_dir: Path) -> str:
                     return val.strip().strip("\"'")
     raise RuntimeError(
         "OPENAQ_API_KEY not found. Register free at https://explore.openaq.org/register, then "
-        'PowerShell: $env:OPENAQ_API_KEY="your-key"  (or add it to a .env file at the repo root).'
+        'run: export OPENAQ_API_KEY="your-key"  (or add it to a .env file at the repo root).'
     )
 
 
@@ -80,9 +82,13 @@ def _get(path: str, params: dict, api_key: str, cache_dir: Path, retries: int = 
     ckey = hashlib.md5((path + json.dumps(params, sort_keys=True)).encode()).hexdigest()
     cache_file = cache_dir / f"{ckey}.json"
     if cache_file.exists():
-        return json.loads(cache_file.read_text(encoding="utf-8"))
+        try:
+            return json.loads(cache_file.read_text(encoding="utf-8"))
+        except (ValueError, OSError):
+            cache_file.unlink(missing_ok=True)
 
     last_err: Exception | None = None
+    server_err_count = 0
     for attempt in range(retries):
         try:
             resp = requests.get(
@@ -91,10 +97,18 @@ def _get(path: str, params: dict, api_key: str, cache_dir: Path, retries: int = 
             if resp.status_code in (401, 403):
                 raise PermissionError(f"OpenAQ rejected the API key (HTTP {resp.status_code}).")
             if resp.status_code == 429 or resp.status_code >= 500:
+                last_err = requests.HTTPError(f"HTTP {resp.status_code}")
+                if resp.status_code >= 500:
+                    server_err_count += 1
+                    if server_err_count >= MAX_5XX_RETRIES:
+                        log.warning(
+                            "HTTP %s on %s after %d attempts; giving up on this endpoint.",
+                            resp.status_code, path, server_err_count,
+                        )
+                        break
                 retry_after = resp.headers.get("Retry-After")
                 wait = int(retry_after) if retry_after and retry_after.isdigit() else 2 ** (attempt + 1)
                 log.warning("HTTP %s on %s; sleeping %ds", resp.status_code, path, wait)
-                last_err = requests.HTTPError(f"HTTP {resp.status_code}")
                 time.sleep(wait)
                 continue
             resp.raise_for_status()
@@ -145,8 +159,11 @@ def find_pm25_stations(bbox: tuple[float, float, float, float], api_key: str, ca
         if len(results) < PAGE_LIMIT:
             break
         page += 1
-    log.info("Found %d PM2.5 stations in bbox (skipped %d low-cost sensors)", len(rows), skipped_lowcost)
-    return pd.DataFrame(rows)
+    df = pd.DataFrame(rows)
+    if not df.empty:
+        df = df.drop_duplicates("station_id").reset_index(drop=True)
+    log.info("Found %d PM2.5 stations in bbox (skipped %d low-cost sensors)", len(df), skipped_lowcost)
+    return df
 
 
 def fetch_station_hours(
@@ -263,10 +280,25 @@ def fetch_station_pm25_for_cameras(
     hour_index = pd.date_range(t0.tz_localize(None), t1.tz_localize(None), freq="h", inclusive="left")
 
     series = {}
-    for row in stations.itertuples():
-        s = fetch_station_hours(row.sensor_id, start_utc, end_utc, api_key, cache_dir)
+    failed_sensors = []
+    for idx, row in enumerate(stations.itertuples(), start=1):
+        try:
+            s = fetch_station_hours(row.sensor_id, start_utc, end_utc, api_key, cache_dir)
+        except RuntimeError as exc:
+            log.warning(
+                "[%d/%d] Skipping broken sensor %s (station %s %s): %s",
+                idx, len(stations), row.sensor_id, row.station_id, str(row.station_name)[:35], exc,
+            )
+            failed_sensors.append(row.sensor_id)
+            s = pd.Series(dtype=float)
         series[row.station_id] = s.reindex(hour_index)
-        log.info("Station %-8s %-35s valid hours: %3d / %d", row.station_id, str(row.station_name)[:35], s.size, len(hour_index))
+        log.info(
+            "[%d/%d] Station %-8s %-35s valid hours: %3d / %d",
+            idx, len(stations), row.station_id, str(row.station_name)[:35], s.size, len(hour_index),
+        )
+
+    if failed_sensors:
+        log.warning("Skipped %d broken sensor(s) due to OpenAQ server errors: %s", len(failed_sensors), failed_sensors)
 
     wide = pd.DataFrame(series, index=hour_index)
     stations["n_valid_hours"] = stations["station_id"].map(wide.notna().sum())
@@ -275,7 +307,7 @@ def fetch_station_pm25_for_cameras(
     if keep.empty:
         raise RuntimeError(
             f"No station has >= {MIN_COVERAGE:.0%} hourly coverage for {start_date}..{end_date}. "
-            "OpenAQ may not have archived this window; check the log above."
+            "OpenAQ may not have archived this window; build_pipeline.py will fall back to Open-Meteo pm25_level."
         )
     log.info("Using %d / %d stations with enough data", len(keep), len(stations))
     wide = wide[keep["station_id"].tolist()]
@@ -296,17 +328,27 @@ def fetch_station_pm25_for_cameras(
     return out
 
 
+def _resolve_date_window(staging: Path) -> tuple[str, str]:
+    for fname in ("image_manifest.parquet", "image_features.parquet"):
+        p = staging / fname
+        if p.exists() and p.stat().st_size > 0:
+            try:
+                m = pd.read_parquet(p, columns=["captured_at"]).dropna()
+                if not m.empty:
+                    ts = pd.to_datetime(m["captured_at"])
+                    return ts.min().date().isoformat(), ts.max().date().isoformat()
+            except Exception:
+                pass
+    log.warning("No non-empty manifest/features found; using default window 2026-08-24..2026-09-02")
+    return "2026-08-24", "2026-09-02"
+
+
 if __name__ == "__main__":
+    logging.basicConfig(level=logging.INFO, format="[%(name)s] %(levelname)s: %(message)s")
     data_dir = get_data_dir()
     staging = data_dir / "staging"
-
-    manifest_path = staging / "image_manifest.parquet"
-    if manifest_path.exists():
-        m = pd.read_parquet(manifest_path, columns=["captured_at"])
-        start, end = m["captured_at"].min().date().isoformat(), m["captured_at"].max().date().isoformat()
-    else:
-        start, end = "2026-08-24", "2026-09-02"
-        log.warning("No manifest yet; using default window %s..%s", start, end)
+    start, end = _resolve_date_window(staging)
+    log.info("Fetching OpenAQ PM2.5 for date window %s..%s", start, end)
 
     fetch_station_pm25_for_cameras(
         staging / "dim_cameras.parquet",

@@ -1,0 +1,157 @@
+{
+  "clustering": {
+    "n_clusters": 4,
+    "silhouette_score": 0.2966,
+    "cluster_summary": {
+      "Baseline / Moderate Secondary Roads": {
+        "camera_count": 48,
+        "morning_pcu": 5.23,
+        "midday_pcu": 5.75,
+        "evening_pcu": 4.17,
+        "heavy_vehicle_avg": 0.87,
+        "rain_impact_pct": 6.09,
+        "poi_density": 35.81,
+        "avg_pm25": 10.34
+      },
+      "Dense Urban Commercial / POI Hub": {
+        "camera_count": 13,
+        "morning_pcu": 4.8,
+        "midday_pcu": 5.2,
+        "evening_pcu": 3.15,
+        "heavy_vehicle_avg": 0.65,
+        "rain_impact_pct": 7.21,
+        "poi_density": 242.0,
+        "avg_pm25": 14.76
+      },
+      "Major Arterial & Heavy Transit Corridor": {
+        "camera_count": 26,
+        "morning_pcu": 12.48,
+        "midday_pcu": 13.67,
+        "evening_pcu": 9.51,
+        "heavy_vehicle_avg": 2.04,
+        "rain_impact_pct": 11.77,
+        "poi_density": 54.31,
+        "avg_pm25": 11.44
+      },
+      "Rain-Sensitive Bottleneck (High Wet Surge)": {
+        "camera_count": 13,
+        "morning_pcu": 5.18,
+        "midday_pcu": 5.63,
+        "evening_pcu": 3.6,
+        "heavy_vehicle_avg": 0.84,
+        "rain_impact_pct": 57.89,
+        "poi_density": 43.23,
+        "avg_pm25": 13.6
+      }
+    }
+  },
+  "supervised_regression": {
+    "target": "avg_pcu",
+    "split_strategy": "chronological_day_split (5 train days / 2 test days)",
+    "train_dates": [
+      "2026-08-25",
+      "2026-08-26",
+      "2026-08-27",
+      "2026-08-28",
+      "2026-08-29"
+    ],
+    "test_dates": [
+      "2026-08-30",
+      "2026-08-31"
+    ],
+    "train_rows": 7565,
+    "test_rows": 3094,
+    "features_used": [
+      "camera_id",
+      "hour_of_day",
+      "hour_sin",
+      "hour_cos",
+      "day_of_week",
+      "is_weekend",
+      "rain_mm",
+      "temperature",
+      "flood_risk_flag",
+      "pm25_level",
+      "poi_count_300m",
+      "transit_dist_m",
+      "lat",
+      "lon"
+    ],
+    "best_model": "HistGradientBoostingRegressor",
+    "benchmarks": {
+      "Ridge (Baseline)": {
+        "test_mae": 2.3188,
+        "test_rmse": 3.1623,
+        "test_r2": 0.5607
+      },
+      "RandomForestRegressor": {
+        "test_mae": 2.1233,
+        "test_rmse": 2.9441,
+        "test_r2": 0.6193
+      },
+      "HistGradientBoostingRegressor": {
+        "test_mae": 1.9746,
+        "test_rmse": 2.7226,
+        "test_r2": 0.6744
+      }
+    },
+    "permutation_importance_test": [
+      {
+        "feature": "camera_id",
+        "mae_increase": 2.4434
+      },
+      {
+        "feature": "hour_of_day",
+        "mae_increase": 0.4701
+      },
+      {
+        "feature": "hour_cos",
+        "mae_increase": 0.449
+      },
+      {
+        "feature": "day_of_week",
+        "mae_increase": 0.1862
+      },
+      {
+        "feature": "hour_sin",
+        "mae_increase": 0.0388
+      },
+      {
+        "feature": "pm25_level",
+        "mae_increase": 0.0239
+      },
+      {
+        "feature": "rain_mm",
+        "mae_increase": 0.0071
+      },
+      {
+        "feature": "lon",
+        "mae_increase": 0.005
+      },
+      {
+        "feature": "transit_dist_m",
+        "mae_increase": 0.0014
+      },
+      {
+        "feature": "lat",
+        "mae_increase": 0.0013
+      },
+      {
+        "feature": "is_weekend",
+        "mae_increase": 0.0
+      },
+      {
+        "feature": "flood_risk_flag",
+        "mae_increase": 0.0
+      },
+      {
+        "feature": "poi_count_300m",
+        "mae_increase": -0.0002
+      },
+      {
+        "feature": "temperature",
+        "mae_increase": -0.0114
+      }
+    ]
+  }
+}
