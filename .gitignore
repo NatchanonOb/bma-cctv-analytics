@@ -7,11 +7,13 @@ venv/
 __pycache__/
 *.pyc
 
-# OS artifacts
+# OS & local archive artifacts
 .DS_Store
+*.zip
 
-# Raw CCTV images & runtime model weights
+# Raw CCTV images, scraped snapshots & runtime model weights
 data/cctv_images/
+data/raw/
 *.pt
 
 # API caches & debug previews

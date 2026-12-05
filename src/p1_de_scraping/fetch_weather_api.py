@@ -2,39 +2,58 @@
 # File: src/p1_de_scraping/fetch_weather_api.py
 # Owner: Person 1 (Data Engineer & Web Scraper Lead)
 # Responsibility:
-#   1. Build 'data/staging/image_manifest.parquet' only if missing/empty and
-#      raw CCTV images exist locally.
-#   2. Fetch historical hourly weather (precipitation, temperature) and modeled
-#      PM2.5 from Open-Meteo Archive & Air Quality APIs across all cameras using
-#      rounded spatial grid batching + disk caching.
-#   3. Save hourly weather table to 'data/staging/weather_events.parquet'.
+#   1. Scan 'data/cctv_images/<camera_id>/' to build 'data/staging/image_manifest.parquet'
+#      (preserves existing non-empty manifest on machines without raw images).
+#   2. Fetch historical hourly weather + modeled PM2.5 (Open-Meteo) for all 100 cameras
+#      using rounded spatial grid batching + disk caching.
+#   3. Derive image-aligned rain features (rain_mm_hour via shift(-1), rain_3h,
+#      is_raining, rain_level, heavy_rain_flag) and save 'data/staging/weather_events.parquet'.
+#
+# Timezone convention (whole project): every timestamp is NAIVE local time
+# (Asia/Bangkok, UTC+7).
 # ==============================================================================
 
 from __future__ import annotations
 
 import hashlib
 import json
+import logging
 import re
 import time
 from datetime import datetime
 from pathlib import Path
 
+import numpy as np
 import pandas as pd
 import requests
 
+logging.basicConfig(level=logging.INFO, format="%(asctime)s [%(levelname)s] %(message)s")
+log = logging.getLogger("fetch_weather_api")
+
+# --- Config -------------------------------------------------------------------
 WEATHER_URL = "https://archive-api.open-meteo.com/v1/archive"
 AIR_URL = "https://air-quality-api.open-meteo.com/v1/air-quality"
 TIMEZONE = "Asia/Bangkok"
-
-_ID_CANDIDATES = ("camera_id", "cam_id", "id")
-_LAT_CANDIDATES = ("lat", "latitude")
-_LON_CANDIDATES = ("lon", "lng", "longitude")
-
-GRID_DECIMALS = 2          # ~1.1 km grid deduplication (Open-Meteo grid is ~9-11 km)
-BATCH_SIZE = 25            # multi-location batch size per HTTP request
+BATCH_SIZE = 20               # coordinates per API call
+COORD_DECIMALS = 2            # ~1.1 km; cameras sharing a rounded point share one fetch
 REQUEST_PAUSE_S = 0.5
-FILENAME_PATTERN = re.compile(r"^(\d+)_.*_(\d{8})_(\d{6})$")
-VALID_EXTENSIONS = {".jpg", ".jpeg", ".png"}
+HEAVY_RAIN_MM_PER_HR = 7.6    # WMO "heavy rain" threshold (mm/hour)
+TRACE_MM = 0.1                # below this = dry (API resolution is 0.1 mm)
+RAIN_MIN_MM = 0.5             # >= this counts as raining; 0.1-0.4 mm/h is model drizzle
+RAIN_LEVEL_BINS = [-np.inf, TRACE_MM, RAIN_MIN_MM, 2.5, HEAVY_RAIN_MM_PER_HR, np.inf]
+RAIN_LEVEL_LABELS = ["dry", "trace", "light", "moderate", "heavy"]
+IMAGE_SUFFIXES = {".jpg", ".jpeg", ".png"}
+
+# <camera_id>_<location>_<detail>_<YYYYMMDD>_<HHMMSS>.jpg
+_FILENAME_RE = re.compile(
+    r"^(?P<cam>[^_]+)_.*_(?P<date>\d{8})_(?P<time>\d{6})\.(?:jpe?g|png)$",
+    re.IGNORECASE | re.DOTALL,
+)
+
+# Accepted column names in dim_cameras.parquet (imported by sibling P1 scripts)
+_ID_CANDIDATES = ("camera_id", "cctv_id", "id", "cam_id")
+_LAT_CANDIDATES = ("lat", "latitude")
+_LON_CANDIDATES = ("lon", "lng", "long", "longitude")
 
 
 def get_data_dir() -> Path:
@@ -46,122 +65,188 @@ def get_data_dir() -> Path:
     return Path("data")
 
 
-def _pick_column(df: pd.DataFrame, candidates: tuple[str, ...], label: str) -> str:
-    """Return the first matching column name from candidates (case-insensitive fallback)."""
-    for col in candidates:
-        if col in df.columns:
-            return col
-    lower_map = {c.lower(): c for c in df.columns}
-    for col in candidates:
-        if col.lower() in lower_map:
-            return lower_map[col.lower()]
-    raise KeyError(f"Cannot find {label} column. Tried {candidates}, found {list(df.columns)}.")
+def _pick_column(df: pd.DataFrame, candidates: tuple[str, ...], what: str) -> str:
+    lowered = {c.lower(): c for c in df.columns}
+    for cand in candidates:
+        if cand in lowered:
+            return lowered[cand]
+    raise KeyError(f"dim_cameras has no {what} column. Looked for {candidates}; found {list(df.columns)}")
 
 
-def build_image_manifest(raw_images_dir: Path, output_parquet: Path) -> pd.DataFrame:
+# ==============================================================================
+# 1. Image manifest
+# ==============================================================================
+def build_image_manifest(
+    raw_images_dir: Path,
+    output_parquet: Path,
+    force: bool = False,
+) -> pd.DataFrame:
     """
-    Scan 'data/cctv_images/' and build 'data/staging/image_manifest.parquet'.
-    Preserves existing non-empty manifest so machines without raw images do not
-    overwrite Person 2's manifest.
+    Scan raw_images_dir recursively, parse camera_id + captured_at from filenames,
+    and save 'data/staging/image_manifest.parquet'.
+    Preserves an existing non-empty manifest unless force=True so teammates without
+    local raw images do not overwrite it.
     """
-    if output_parquet.exists() and output_parquet.stat().st_size > 0:
+    raw_images_dir = Path(raw_images_dir)
+    output_parquet = Path(output_parquet)
+
+    if not force and output_parquet.exists() and output_parquet.stat().st_size > 0:
         try:
-            df_existing = pd.read_parquet(output_parquet)
-            if not df_existing.empty:
-                print(f"[Manifest] Reusing existing manifest ({len(df_existing)} rows): {output_parquet}")
-                return df_existing
+            existing = pd.read_parquet(output_parquet)
+            if not existing.empty:
+                log.info("Reusing existing manifest (%d rows): %s", len(existing), output_parquet)
+                return existing
         except Exception:
             pass
 
     if not raw_images_dir.exists():
-        print(f"[Manifest Info] '{raw_images_dir}' not found locally; skipping manifest rebuild.")
+        log.warning("Raw image folder not found locally (%s); skipping manifest rebuild.", raw_images_dir)
         return pd.DataFrame(columns=["image_name", "camera_id", "file_path", "captured_at"])
 
-    records = []
-    for img_path in raw_images_dir.rglob("*"):
-        if not img_path.is_file() or img_path.suffix.lower() not in VALID_EXTENSIONS:
+    rows, skipped, folder_mismatch = [], [], 0
+    for path in raw_images_dir.rglob("*"):
+        if not path.is_file() or path.suffix.lower() not in IMAGE_SUFFIXES:
             continue
+        m = _FILENAME_RE.match(path.name)
+        if not m:
+            skipped.append(path.name)
+            continue
+        try:
+            captured_at = datetime.strptime(m["date"] + m["time"], "%Y%m%d%H%M%S")
+        except ValueError:
+            skipped.append(path.name)
+            continue
+        if path.parent.name != m["cam"]:
+            folder_mismatch += 1
+        rows.append(
+            {
+                "image_name": path.name,
+                "camera_id": m["cam"],
+                "file_path": str(path.resolve()),
+                "captured_at": captured_at,
+            }
+        )
 
-        match = FILENAME_PATTERN.match(img_path.stem)
-        if match:
-            cam_id, ymd_str, hms_str = match.groups()
-            captured_at = datetime.strptime(f"{ymd_str}_{hms_str}", "%Y%m%d_%H%M%S")
-        else:
-            cam_id = img_path.parent.name
-            captured_at = pd.NaT
+    df = pd.DataFrame(rows, columns=["image_name", "camera_id", "file_path", "captured_at"])
+    if df.empty:
+        raise ValueError(f"No parsable images found under {raw_images_dir}")
 
-        records.append({
-            "image_name": img_path.name,
-            "camera_id": str(cam_id),
-            "file_path": str(img_path.resolve()),
-            "captured_at": captured_at,
-        })
+    df["captured_at"] = pd.to_datetime(df["captured_at"])
+    df = df.drop_duplicates(subset=["camera_id", "captured_at"]).sort_values(
+        ["camera_id", "captured_at"], ignore_index=True
+    )
 
-    df_manifest = pd.DataFrame(records).dropna(subset=["captured_at"])
-    df_manifest = df_manifest.sort_values(["camera_id", "captured_at"]).reset_index(drop=True)
+    per_cam = df.groupby("camera_id").size()
+    log.info(
+        "Manifest: %d images, %d cameras, %d-%d images/camera, %s -> %s",
+        len(df), per_cam.size, per_cam.min(), per_cam.max(),
+        df["captured_at"].min(), df["captured_at"].max(),
+    )
+    if skipped:
+        log.warning("Skipped %d files with unparsable names (e.g. %s)", len(skipped), skipped[:3])
+    if folder_mismatch:
+        log.warning("%d files sit in a folder that differs from their filename camera_id", folder_mismatch)
 
     output_parquet.parent.mkdir(parents=True, exist_ok=True)
-    df_manifest.to_parquet(output_parquet, index=False)
-    print(f"[Manifest] Indexed {len(df_manifest)} valid images across {df_manifest['camera_id'].nunique()} cameras.")
-    return df_manifest
+    df.to_parquet(output_parquet, index=False)
+    log.info("Saved %s", output_parquet)
+    return df
 
 
-def _cached_open_meteo_batch(
-    url: str,
-    points: list[tuple[float, float]],
-    hourly_vars: str,
-    start_date: str,
-    end_date: str,
-    cache_dir: Path,
-    retries: int = 5,
-) -> dict[tuple[float, float], dict]:
-    """Fetch Open-Meteo hourly JSON for a batch of rounded (lat, lon) points with disk cache."""
-    params = {
-        "latitude": ",".join(f"{lat:.{GRID_DECIMALS}f}" for lat, _ in points),
-        "longitude": ",".join(f"{lon:.{GRID_DECIMALS}f}" for _, lon in points),
-        "start_date": start_date,
-        "end_date": end_date,
-        "hourly": hourly_vars,
-        "timezone": TIMEZONE,
-    }
-    cache_key = hashlib.md5((url + json.dumps(params, sort_keys=True)).encode("utf-8")).hexdigest()
-    cache_file = cache_dir / f"{cache_key}.json"
-
-    body = None
+# ==============================================================================
+# 2. Weather + modeled PM2.5
+# ==============================================================================
+def _get_json_cached(url: str, params: dict, cache_dir: Path, retries: int = 5) -> object:
+    """GET with disk cache + exponential backoff on 429/5xx/network errors."""
+    key = hashlib.md5((url + json.dumps(params, sort_keys=True)).encode("utf-8")).hexdigest()
+    cache_file = cache_dir / f"{key}.json"
     if cache_file.exists():
         try:
-            body = json.loads(cache_file.read_text(encoding="utf-8"))
+            return json.loads(cache_file.read_text(encoding="utf-8"))
         except (ValueError, OSError):
             cache_file.unlink(missing_ok=True)
 
-    if body is None:
-        last_err: Exception | None = None
-        for attempt in range(retries):
-            try:
-                resp = requests.get(url, params=params, timeout=60)
-                if resp.status_code == 429 or resp.status_code >= 500:
-                    wait = 2 ** (attempt + 1)
-                    print(f"[Open-Meteo] HTTP {resp.status_code}; retrying in {wait}s...")
-                    last_err = requests.HTTPError(f"HTTP {resp.status_code}")
-                    time.sleep(wait)
-                    continue
-                resp.raise_for_status()
-                body = resp.json()
-                cache_dir.mkdir(parents=True, exist_ok=True)
-                cache_file.write_text(json.dumps(body), encoding="utf-8")
-                time.sleep(REQUEST_PAUSE_S)
-                break
-            except (requests.RequestException, ValueError) as exc:
-                last_err = exc
-                time.sleep(2 ** attempt)
-        if body is None:
-            raise RuntimeError(f"Open-Meteo request failed for {url}: {last_err}")
+    last_err: Exception | None = None
+    for attempt in range(retries):
+        try:
+            resp = requests.get(url, params=params, timeout=60)
+            if resp.status_code == 429 or resp.status_code >= 500:
+                raise requests.HTTPError(f"HTTP {resp.status_code}: {resp.text[:200]}")
+            resp.raise_for_status()
+            data = resp.json()
+            cache_dir.mkdir(parents=True, exist_ok=True)
+            cache_file.write_text(json.dumps(data), encoding="utf-8")
+            time.sleep(REQUEST_PAUSE_S)
+            return data
+        except (requests.RequestException, ValueError) as err:
+            last_err = err
+            wait = 2 ** attempt
+            log.warning("Request failed (%s); retry %d/%d in %ds", err, attempt + 1, retries, wait)
+            time.sleep(wait)
+    raise RuntimeError(f"Giving up on {url}: {last_err}")
 
-    items = body if isinstance(body, list) else [body]
-    if len(items) != len(points):
-        raise RuntimeError(f"Expected {len(points)} locations from {url}, got {len(items)}.")
 
-    return {pt: item.get("hourly", {}) for pt, item in zip(points, items)}
+def _fetch_grid(
+    url: str,
+    hourly_vars: list[str],
+    points: list[tuple[float, float]],
+    start_date: str,
+    end_date: str,
+    cache_dir: Path,
+) -> pd.DataFrame:
+    """Fetch hourly vars for many (lat, lon) points; returns a long DataFrame."""
+    frames = []
+    for i in range(0, len(points), BATCH_SIZE):
+        batch = points[i : i + BATCH_SIZE]
+        params = {
+            "latitude": ",".join(str(lat) for lat, _ in batch),
+            "longitude": ",".join(str(lon) for _, lon in batch),
+            "start_date": start_date,
+            "end_date": end_date,
+            "hourly": ",".join(hourly_vars),
+            "timezone": TIMEZONE,
+        }
+        payload = _get_json_cached(url, params, cache_dir)
+        results = payload if isinstance(payload, list) else [payload]
+        if len(results) != len(batch):
+            raise RuntimeError(f"Expected {len(batch)} results, got {len(results)}")
+
+        for (lat, lon), res in zip(batch, results):
+            df = pd.DataFrame(res["hourly"])
+            df["hour_bucket"] = pd.to_datetime(df.pop("time"))
+            df["lat_key"], df["lon_key"] = lat, lon
+            frames.append(df)
+        log.info("Fetched %d/%d points from %s", min(i + BATCH_SIZE, len(points)), len(points), url)
+    return pd.concat(frames, ignore_index=True)
+
+
+def add_rain_features(df: pd.DataFrame) -> pd.DataFrame:
+    """
+    Derive image-aligned rain features. Needs one row per camera per consecutive hour.
+
+    Open-Meteo labels hourly precipitation with the END of the hour (the value at
+    13:00 is the sum over 12:00-13:00). An image taken at 13:20 belongs to 13:00-14:00,
+    i.e. the value labelled 14:00:
+      rain_mm_hour     rain that fell during [hour_bucket, hour_bucket + 1h) (= next label)
+      rain_3h          rain_mm_hour summed over this hour and the 2 before it (wet-road memory)
+      is_raining       rain_mm_hour >= 0.5 mm (trace 0.1-0.4 mm excluded)
+      rain_level       dry (<0.1) / trace (<0.5) / light (<2.5) / moderate (<7.6) / heavy (>=7.6)
+      heavy_rain_flag  rain_mm_hour >= 7.6 mm (WMO heavy rain threshold)
+      flood_risk_flag  backward-compatible alias of heavy_rain_flag
+    """
+    df = df.sort_values(["camera_id", "hour_bucket"], ignore_index=True)
+    df["rain_mm_hour"] = df.groupby("camera_id")["rain_mm"].shift(-1)
+    df["rain_3h"] = df.groupby("camera_id")["rain_mm_hour"].transform(
+        lambda s: s.rolling(3, min_periods=1).sum()
+    )
+    r = df["rain_mm_hour"]
+    df["is_raining"] = r >= RAIN_MIN_MM
+    df["heavy_rain_flag"] = r >= HEAVY_RAIN_MM_PER_HR
+    df["flood_risk_flag"] = df["heavy_rain_flag"]
+    df["rain_level"] = pd.cut(
+        r, bins=RAIN_LEVEL_BINS, labels=RAIN_LEVEL_LABELS, right=False
+    ).astype(object)
+    return df
 
 
 def fetch_hourly_weather_for_cameras(
@@ -172,23 +257,10 @@ def fetch_hourly_weather_for_cameras(
     cache_dir: Path | None = None,
 ) -> pd.DataFrame:
     """
-    Query Open-Meteo Archive API (precipitation, temperature_2m) and Air Quality API (pm2_5)
-    across all cameras, deduplicated onto a rounded spatial grid with disk caching.
-    Output Schema:
-      - camera_id (str)
-      - hour_bucket (timestamp)
-      - rain_mm (float)
-      - temperature (float)
-      - flood_risk_flag (bool)
-      - pm25_level (float)
+    Fetch hourly rain / temperature / modeled PM2.5 for every camera and save
+    'data/staging/weather_events.parquet'.
     """
-    dim_cameras_parquet = Path(dim_cameras_parquet)
-    output_parquet = Path(output_parquet)
-
-    if not dim_cameras_parquet.exists() or dim_cameras_parquet.stat().st_size == 0:
-        print("[Weather API] Waiting for dim_cameras.parquet from Person 3.")
-        return pd.DataFrame()
-
+    dim_cameras_parquet, output_parquet = Path(dim_cameras_parquet), Path(output_parquet)
     cache_dir = Path(cache_dir) if cache_dir else output_parquet.parent.parent / "cache" / "open_meteo"
 
     cams = pd.read_parquet(dim_cameras_parquet)
@@ -200,78 +272,48 @@ def fetch_hourly_weather_for_cameras(
         columns={id_col: "camera_id", lat_col: "lat", lon_col: "lon"}
     )
     cams["camera_id"] = cams["camera_id"].astype(str).str.strip()
-    cams["lat"] = cams["lat"].astype(float)
-    cams["lon"] = cams["lon"].astype(float)
-    cams = cams.dropna(subset=["lat", "lon"]).drop_duplicates("camera_id").reset_index(drop=True)
+    n_before = len(cams)
+    cams = cams.dropna(subset=["lat", "lon"]).drop_duplicates("camera_id")
+    if len(cams) < n_before:
+        log.warning("Dropped %d camera rows with missing coords / duplicate ids", n_before - len(cams))
 
-    cams["grid_pt"] = list(
-        zip(cams["lat"].round(GRID_DECIMALS), cams["lon"].round(GRID_DECIMALS))
+    cams["lat_key"] = cams["lat"].astype(float).round(COORD_DECIMALS)
+    cams["lon_key"] = cams["lon"].astype(float).round(COORD_DECIMALS)
+    points = list(cams[["lat_key", "lon_key"]].drop_duplicates().itertuples(index=False, name=None))
+    log.info("%d cameras -> %d unique API points (%s..%s)", len(cams), len(points), start_date, end_date)
+
+    weather = _fetch_grid(WEATHER_URL, ["precipitation", "temperature_2m"], points, start_date, end_date, cache_dir)
+    try:
+        air = _fetch_grid(AIR_URL, ["pm2_5"], points, start_date, end_date, cache_dir)
+        grid = weather.merge(air, on=["lat_key", "lon_key", "hour_bucket"], how="left")
+    except RuntimeError as err:
+        log.warning("PM2.5 fetch failed, pm25_level will be NaN: %s", err)
+        grid = weather.assign(pm2_5=float("nan"))
+
+    out = cams[["camera_id", "lat_key", "lon_key"]].merge(grid, on=["lat_key", "lon_key"], how="left")
+    out = out.rename(
+        columns={"precipitation": "rain_mm", "temperature_2m": "temperature", "pm2_5": "pm25_level"}
     )
-    unique_pts = list(dict.fromkeys(cams["grid_pt"].tolist()))
-    print(f"[Weather] Fetching {start_date}..{end_date} for {len(cams)} cameras ({len(unique_pts)} grid points)...")
+    out = add_rain_features(out)
+    out = out[
+        [
+            "camera_id", "hour_bucket", "rain_mm", "rain_mm_hour", "rain_3h",
+            "is_raining", "rain_level", "heavy_rain_flag", "flood_risk_flag",
+            "temperature", "pm25_level",
+        ]
+    ]
 
-    weather_by_pt: dict[tuple[float, float], dict] = {}
-    air_by_pt: dict[tuple[float, float], dict] = {}
+    log.info(
+        "Weather table: %d rows | missing rain=%d, temp=%d, pm25=%d | raining=%.1f%%, heavy=%d | levels: %s",
+        len(out), int(out["rain_mm"].isna().sum()), int(out["temperature"].isna().sum()),
+        int(out["pm25_level"].isna().sum()), 100 * out["is_raining"].mean(),
+        int(out["heavy_rain_flag"].sum()), out["rain_level"].value_counts().to_dict(),
+    )
 
-    for i in range(0, len(unique_pts), BATCH_SIZE):
-        batch = unique_pts[i : i + BATCH_SIZE]
-        weather_by_pt.update(
-            _cached_open_meteo_batch(
-                WEATHER_URL, batch, "precipitation,temperature_2m", start_date, end_date, cache_dir
-            )
-        )
-        try:
-            air_by_pt.update(
-                _cached_open_meteo_batch(
-                    AIR_URL, batch, "pm2_5", start_date, end_date, cache_dir
-                )
-            )
-        except Exception as exc:
-            print(f"[Air Quality Warning] Batch {i // BATCH_SIZE + 1} failed ({exc}); using fallback PM2.5.")
-
-    frames: list[pd.DataFrame] = []
-    for row in cams.itertuples():
-        w_hourly = weather_by_pt.get(row.grid_pt, {})
-        times = pd.to_datetime(w_hourly.get("time", []))
-        if len(times) == 0:
-            continue
-
-        rains = pd.to_numeric(pd.Series(w_hourly.get("precipitation", [])), errors="coerce").fillna(0.0).clip(lower=0.0)
-        temps = pd.to_numeric(pd.Series(w_hourly.get("temperature_2m", [])), errors="coerce").ffill().bfill().fillna(30.0)
-
-        a_hourly = air_by_pt.get(row.grid_pt, {})
-        if a_hourly.get("time") and a_hourly.get("pm2_5"):
-            air_series = pd.Series(
-                pd.to_numeric(a_hourly["pm2_5"], errors="coerce"),
-                index=pd.to_datetime(a_hourly["time"]),
-            )
-            pm25 = air_series.reindex(times).ffill().bfill().fillna(25.0).to_numpy(dtype=float)
-        else:
-            pm25 = pd.Series(25.0, index=range(len(times))).to_numpy(dtype=float)
-
-        frames.append(
-            pd.DataFrame({
-                "camera_id": str(row.camera_id),
-                "hour_bucket": times,
-                "rain_mm": rains.to_numpy(dtype=float),
-                "temperature": temps.to_numpy(dtype=float),
-                "flood_risk_flag": (rains >= 10.0).to_numpy(dtype=bool),
-                "pm25_level": pm25,
-            })
-        )
-
-    if frames:
-        df_weather = pd.concat(frames, ignore_index=True)
-    else:
-        df_weather = pd.DataFrame(
-            columns=["camera_id", "hour_bucket", "rain_mm", "temperature", "flood_risk_flag", "pm25_level"]
-        )
-
-    df_weather["camera_id"] = df_weather["camera_id"].astype(str)
     output_parquet.parent.mkdir(parents=True, exist_ok=True)
-    df_weather.to_parquet(output_parquet, index=False)
-    print(f"[Weather] Saved {len(df_weather)} hourly records to {output_parquet}")
-    return df_weather
+    out.to_parquet(output_parquet, index=False)
+    log.info("Saved %s", output_parquet)
+    return out
 
 
 def _resolve_date_window(staging_dir: Path) -> tuple[str, str]:
@@ -286,6 +328,7 @@ def _resolve_date_window(staging_dir: Path) -> tuple[str, str]:
                     return ts.min().date().isoformat(), ts.max().date().isoformat()
             except Exception:
                 pass
+    log.warning("No manifest/features found; using default window 2026-08-24..2026-09-02")
     return "2026-08-24", "2026-09-02"
 
 
@@ -293,13 +336,13 @@ if __name__ == "__main__":
     data_dir = get_data_dir()
     staging_dir = data_dir / "staging"
     build_image_manifest(
-        raw_images_dir=data_dir / "cctv_images",
-        output_parquet=staging_dir / "image_manifest.parquet",
+        data_dir / "cctv_images",
+        staging_dir / "image_manifest.parquet",
     )
     start_date, end_date = _resolve_date_window(staging_dir)
     fetch_hourly_weather_for_cameras(
-        dim_cameras_parquet=staging_dir / "dim_cameras.parquet",
-        output_parquet=staging_dir / "weather_events.parquet",
+        staging_dir / "dim_cameras.parquet",
+        staging_dir / "weather_events.parquet",
         start_date=start_date,
         end_date=end_date,
     )

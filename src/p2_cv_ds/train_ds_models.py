@@ -82,11 +82,15 @@ def _prepare_supervised_features(df: pd.DataFrame) -> tuple[pd.DataFrame, list[s
 
     optional_numeric = [
         "rain_mm",
+        "rain_3h",
         "temperature",
         "flood_risk_flag",
         "pm25_level",
         "poi_count_300m",
         "transit_dist_m",
+        "flood_sensor_dist_m",
+        "flood_sensors_500m",
+        "flood_sensors_1000m",
         "lat",
         "lon",
     ]
@@ -114,7 +118,6 @@ def _train_and_benchmark_pcu_models(
     unique_dates = sorted(dates.dropna().unique())
 
     if len(unique_dates) >= 3:
-        # Chronological split (~70% earliest days Train, ~30% latest days Test)
         n_test_days = max(1, int(round(len(unique_dates) * 0.3)))
         split_idx = len(unique_dates) - n_test_days
         train_dates = set(unique_dates[:split_idx])
@@ -211,7 +214,6 @@ def _train_and_benchmark_pcu_models(
     best_pipe = fitted_models[best_name]
     print(f"[DS Benchmark] Selected best model: {best_name}")
 
-    # Permutation Importance on held-out Test Set (model-agnostic & unbiased)
     perm = permutation_importance(
         best_pipe,
         X_test,
@@ -230,8 +232,6 @@ def _train_and_benchmark_pcu_models(
         reverse=True,
     )
 
-    # Generate predictions using the chronological Train-fitted winning model
-    # (Test rows match reported Test MAE/RMSE/R2 identically)
     all_preds = np.clip(best_pipe.predict(feat), 0.0, None)
     pred_series = pd.Series(all_preds, index=df.index).round(2)
     resid_series = (pd.to_numeric(df["avg_pcu"], errors="coerce") - pred_series).round(2)
@@ -275,7 +275,6 @@ def enrich_with_ds_models(input_parquet: str | Path, output_parquet: str | Path)
 
     df["camera_id"] = df["camera_id"].astype(str)
 
-    # Guard against whiteout/blackout sensor frames skewing glare & PCU metrics
     if "avg_brightness" in df.columns:
         df = df[(df["avg_brightness"] > 10.0) & (df["avg_brightness"] < 245.0)].copy()
 
@@ -286,7 +285,7 @@ def enrich_with_ds_models(input_parquet: str | Path, output_parquet: str | Path)
         .round(2)
     )
 
-    # 2. Aggregate Multi-Source Camera Signatures (adapted to 06:00-21:00 active window)
+    # 2. Aggregate Multi-Source Camera Signatures
     sig_records = []
     for cam_id, group in df.groupby("camera_id"):
         morning_pcu = group.loc[group["hour_of_day"].isin([7, 8, 9]), "avg_pcu"].mean()
@@ -294,7 +293,7 @@ def enrich_with_ds_models(input_parquet: str | Path, output_parquet: str | Path)
         evening_pcu = group.loc[group["hour_of_day"].isin([17, 18, 19]), "avg_pcu"].mean()
         heavy_vehicle_avg = (group["avg_bus"] + group["avg_truck"]).mean()
 
-        wet_cond = (group["rain_mm"] > 0.5) | ((group["avg_glare"] > 0.08) & (group["avg_brightness"] < 220.0))
+        wet_cond = (group["rain_mm"] >= 0.5) | ((group["avg_glare"] > 0.08) & (group["avg_brightness"] < 220.0))
         dry_pcu = group.loc[~wet_cond, "avg_pcu"].mean()
         wet_pcu = group.loc[wet_cond, "avg_pcu"].mean()
 
@@ -357,7 +356,6 @@ def enrich_with_ds_models(input_parquet: str | Path, output_parquet: str | Path)
             **{col: round(float(gdf[col].mean()), 2) for col in feature_cols},
         }
 
-    # Merge camera-level insights back into the main hourly analytics table
     df_enriched = df.merge(
         cam_features[["camera_id", "rain_impact_pct", "cluster_group"]],
         on="camera_id",
@@ -370,7 +368,6 @@ def enrich_with_ds_models(input_parquet: str | Path, output_parquet: str | Path)
     df_enriched["pcu_residual"] = resid_pcu
     df_enriched["model_split"] = model_split
 
-    # Save enriched analytics mart & evaluation metrics JSON
     output_path.parent.mkdir(parents=True, exist_ok=True)
     df_enriched.to_parquet(output_path, index=False)
 
