@@ -9,8 +9,10 @@ playwright>=1.42.0
 requests>=2.31.0
 
 # Computer Vision & Machine Learning
+torch>=2.1.0
 ultralytics>=8.1.0
 opencv-python-headless>=4.9.0
+pillow>=10.0.0
 scikit-learn>=1.4.0
 
 # BI Dashboard & Spatial Visualization
